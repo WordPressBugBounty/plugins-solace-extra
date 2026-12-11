@@ -1510,19 +1510,65 @@ class Solace_Extra_WP_Import extends WP_Importer {
 			return $existing_id;
 		}
 
+		// 2.b2) The same image already imported by the Elementor kit, which records
+		//       sha1( demo URL ) on every image it downloads.
+		global $wpdb;
+		$existing_id = (int) $wpdb->get_var( $wpdb->prepare( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-off lookup during import.
+			"SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = '_elementor_source_image_hash' AND meta_value = %s LIMIT 1",
+			sha1( $url )
+		) );
+
+		// 2.b3) Otherwise an image of the kit with the same file name (the kit and the
+		//       parts may link the same file through different site URLs). Only images
+		//       downloaded by the kit import qualify, never the site owner's own media.
+		$filename = isset( $parsed['path'] ) ? basename( $parsed['path'] ) : '';
+		if ( ! $existing_id && '' !== $filename ) {
+			$existing_id = (int) $wpdb->get_var( $wpdb->prepare( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-off lookup during import.
+				"SELECT f.post_id FROM {$wpdb->postmeta} f
+					INNER JOIN {$wpdb->postmeta} h ON h.post_id = f.post_id AND h.meta_key = '_elementor_source_image_hash'
+					INNER JOIN {$wpdb->postmeta} s ON s.post_id = f.post_id AND s.meta_key = 'solace_import_images'
+					WHERE f.meta_key = '_wp_attached_file' AND ( f.meta_value = %s OR f.meta_value LIKE %s )
+					ORDER BY f.post_id DESC LIMIT 1",
+				$filename,
+				'%/' . $wpdb->esc_like( $filename )
+			) );
+		}
+		if ( $existing_id && 'attachment' === get_post_type( $existing_id ) ) {
+			$this->elementor_media_cache[ $normalized_url ] = $existing_id;
+			return $existing_id;
+		}
+
 		// 2.c) As a last resort, and only if attachment fetching is enabled and
-		//      the URL points to the original export site, attempt to download
-		//      the file and create a local attachment.
+		//      the URL points to the original export site (or the demo server the
+		//      import reads from), attempt to download the file and create a local attachment.
 		if ( ! $this->fetch_attachments ) {
 			$this->elementor_media_cache[ $normalized_url ] = 0;
 			return 0;
 		}
 
-		$base = wp_parse_url( $this->base_url );
-		if ( empty( $base['host'] ) || strcasecmp( $base['host'], $parsed['host'] ) !== 0 ) {
+		$hosts = array( (string) wp_parse_url( $this->base_url, PHP_URL_HOST ) );
+		if ( defined( 'SOLACE_EXTRA_DEMO_IMPORT_URL' ) ) {
+			$hosts[] = (string) wp_parse_url( SOLACE_EXTRA_DEMO_IMPORT_URL, PHP_URL_HOST );
+		}
+		if ( ! in_array( strtolower( $parsed['host'] ), array_map( 'strtolower', array_filter( $hosts ) ), true ) ) {
 			// Different host – don't attempt to sideload arbitrary remote files.
 			$this->elementor_media_cache[ $normalized_url ] = 0;
 			return 0;
+		}
+
+		// Elementor's image importer sanitizes SVG files (WordPress refuses SVG uploads)
+		// and records the URL hash, so the kit reuses the file instead of downloading it again.
+		if ( class_exists( '\Elementor\TemplateLibrary\Classes\Import_Images' ) && isset( \Elementor\Plugin::$instance->uploads_manager ) ) {
+			\Elementor\Plugin::$instance->uploads_manager->set_elementor_upload_state( true );
+			\Elementor\Plugin::$instance->uploads_manager->enable_unfiltered_files_upload();
+			$images   = new \Elementor\TemplateLibrary\Classes\Import_Images();
+			$imported = $images->import( array( 'url' => $normalized_url ) );
+			if ( ! empty( $imported['id'] ) && 'attachment' === get_post_type( (int) $imported['id'] ) ) {
+				// Same flag as the kit's images, so removing the demo removes this file too.
+				update_post_meta( (int) $imported['id'], 'solace_import_images', true );
+				$this->elementor_media_cache[ $normalized_url ] = (int) $imported['id'];
+				return (int) $imported['id'];
+			}
 		}
 
 		// Prepare a minimal attachment post array for process_attachment().

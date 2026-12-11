@@ -505,7 +505,13 @@ p:'$solace_extra_font1';
                             <svg class="arrow-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><path d="M201.4 374.6c12.5 12.5 32.8 12.5 45.3 0l160-160c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0L224 306.7 86.6 169.4c-12.5-12.5-32.8-12.5-45.3 0s-12.5 32.8 0 45.3l160 160z"/></svg>
                         </div>
                         <div class="box-content-license">
-                            <?php esc_html_e( 'Images are included in the installation. However, you need to license the images before you can use them in your website or you can replace them with your own.', 'solace-extra' ); ?>
+                            <?php
+                            printf(
+                                /* translators: %s: "contact us" link. */
+                                esc_html__( 'Images are included in the installation. However, you need to license the images before you can use them in your website or you can replace them with your own. If you would like to use the images provided in the Starter Template, please %s for further assistance.', 'solace-extra' ),
+                                '<a href="' . esc_url( 'https://solacewp.com/suggestions/' ) . '" target="_blank" rel="noopener noreferrer">' . esc_html__( 'contact us', 'solace-extra' ) . '</a>'
+                            );
+                            ?>
                         </div>
                     </div>
                 <?php endif; ?>

@@ -68,6 +68,13 @@ class Solace_Import_Elementor_Process extends XWP_Background_Process {
     private $demo_name;
 
     /**
+     * Demo slug of each post the WXR importer created, keyed by the new post ID.
+     *
+     * @var string[]
+     */
+    private $wxr_post_names = array();
+
+    /**
      * Queue items are flat arrays ("action" + "demo_name" strings) -- no
      * objects. Keep unserialize locked down to close the object-injection
      * surface exposed by the vendored background-process defaults.
@@ -170,8 +177,10 @@ class Solace_Import_Elementor_Process extends XWP_Background_Process {
                     add_filter('wp_import_post_data_raw', array($this, 'fix_attachment_guid'));
 
                     // WordPress' own "Hello world!" post exists before the import; remember it
-                    // so it can be moved behind the demo posts afterwards.
+                    // so it can be removed (fresh site) or moved behind the demo posts afterwards.
                     $default_posts = get_posts(array('post_type' => 'post', 'name' => 'hello-world', 'post_status' => 'any', 'fields' => 'ids', 'posts_per_page' => -1));
+                    // A fresh site has no posts besides WordPress' default one.
+                    $fresh_site = $default_posts && count(get_posts(array('post_type' => 'post', 'post_status' => 'any', 'fields' => 'ids', 'posts_per_page' => -1))) === count($default_posts);
 
                     $import_export = \Elementor\Plugin::$instance->app->get_component('import-export');
 
@@ -188,7 +197,7 @@ class Solace_Import_Elementor_Process extends XWP_Background_Process {
                     }
 
                     // No import-specific experiment overrides are needed here.
-                    $import_export->import_kit($zip_file_path, array('include', 'selected_plugins', 'selected_cpt', 'selected_override_conditions'));
+                    $kit_result = $import_export->import_kit($zip_file_path, array('include', 'selected_plugins', 'selected_cpt', 'selected_override_conditions'));
 
                     // Match the demo's Elementor stable-feature states (e.g.
                     // "Optimized Markup") recorded inside the kit's own
@@ -198,7 +207,11 @@ class Solace_Import_Elementor_Process extends XWP_Background_Process {
                     // state per demo afterwards.
                     $this->apply_kit_experiment_states( $zip );
 
-                    $this->push_default_posts_back( $default_posts );
+                    $this->restore_kit_post_names( $zip, $kit_result );
+
+                    $this->copy_kit_attachment_details( $zip );
+
+                    $this->push_default_posts_back( $this->trash_default_posts( $default_posts, $fresh_site ) );
 
                     $this->restore_product_attributes( $demo_name );
 
@@ -613,6 +626,143 @@ class Solace_Import_Elementor_Process extends XWP_Background_Process {
     }
 
     /**
+     * Move WordPress' untouched "Hello world!" post to the trash on a fresh site.
+     *
+     * On a site that had no other posts before the import, the default post only
+     * adds an extra entry (and often an extra page) to the demo blog. It is trashed,
+     * not deleted, so the owner can restore it. A default post that was edited, or
+     * any post on a site with other posts, is kept.
+     *
+     * @param int[] $post_ids   Default posts that existed before the import.
+     * @param bool  $fresh_site Whether the site had no other posts before the import.
+     * @return int[] Default posts that were kept.
+     */
+    private function trash_default_posts( $post_ids, $fresh_site ) {
+        if ( ! $fresh_site ) {
+            return $post_ids;
+        }
+        $kept = array();
+        foreach ( $post_ids as $post_id ) {
+            $post = get_post( $post_id );
+            // Untouched: never modified since WordPress created it.
+            if ( $post && $post->post_modified_gmt === $post->post_date_gmt && wp_trash_post( $post_id ) ) {
+                continue;
+            }
+            $kept[] = $post_id;
+        }
+        return $kept;
+    }
+
+    /**
+     * Give the images downloaded by Elementor the caption, description and alt text of the demo.
+     *
+     * Elementor's content importer downloads every image used by Elementor content as a
+     * new attachment holding only the file name, while the kit's WXR files carry the demo
+     * attachment with its caption, description and alt text (e.g. an Image Gallery shows
+     * the caption). Elementor records sha1( demo URL ) on the downloaded attachment, so
+     * each WXR attachment is matched to its downloaded copy by the URLs the kit content
+     * uses for that attachment ID (or its own URL). Only empty fields of the downloaded
+     * copy are filled.
+     *
+     * @param \ZipArchive $zip Opened handle of the imported kit zip.
+     * @return void
+     */
+    private function copy_kit_attachment_details( $zip ) {
+        global $wpdb;
+
+        if ( ! $zip instanceof \ZipArchive || ! function_exists( 'simplexml_load_string' ) ) {
+            return;
+        }
+
+        // The WXR attachment URL may name another site of the demo network (the exporter runs
+        // on the API site: ".../api/wp-content/..."), so also collect the URLs the kit's
+        // Elementor content uses for each demo attachment ID; Elementor hashed those.
+        $content_urls = array();
+        $collect      = function ( $node ) use ( &$collect, &$content_urls ) {
+            if ( ! is_array( $node ) ) {
+                return;
+            }
+            if ( isset( $node['id'], $node['url'] ) && is_numeric( $node['id'] ) && is_string( $node['url'] ) && '' !== $node['url'] ) {
+                $content_urls[ (int) $node['id'] ][ $node['url'] ] = true;
+            }
+            foreach ( $node as $child ) {
+                $collect( $child );
+            }
+        };
+        for ( $i = 0; $i < $zip->numFiles; $i++ ) {
+            $name = (string) $zip->getNameIndex( $i );
+            if ( preg_match( '#^(content|templates)/.+\.json$#', $name ) ) {
+                $collect( json_decode( (string) $zip->getFromIndex( $i ), true ) );
+            }
+        }
+
+        for ( $i = 0; $i < $zip->numFiles; $i++ ) {
+            $name = (string) $zip->getNameIndex( $i );
+            if ( ! preg_match( '#^wp-content/[^/]+/[^/]+\.xml$#', $name ) ) {
+                continue;
+            }
+            $raw = $zip->getFromIndex( $i );
+            if ( ! $raw || false === strpos( $raw, '<wp:attachment_url>' ) ) {
+                continue;
+            }
+            $xml = simplexml_load_string( $raw, 'SimpleXMLElement', LIBXML_NOCDATA | LIBXML_NONET );
+            if ( ! $xml || ! isset( $xml->channel->item ) ) {
+                continue;
+            }
+            $ns = $xml->getDocNamespaces( true );
+            if ( empty( $ns['wp'] ) ) {
+                continue;
+            }
+
+            foreach ( $xml->channel->item as $item ) {
+                $wp = $item->children( $ns['wp'] );
+                if ( 'attachment' !== (string) $wp->post_type || '' === (string) $wp->attachment_url ) {
+                    continue;
+                }
+                $caption     = empty( $ns['excerpt'] ) ? '' : (string) $item->children( $ns['excerpt'] )->encoded;
+                $description = empty( $ns['content'] ) ? '' : (string) $item->children( $ns['content'] )->encoded;
+                $alt         = '';
+                foreach ( $wp->postmeta as $meta ) {
+                    if ( '_wp_attachment_image_alt' === (string) $meta->meta_key ) {
+                        $alt = (string) $meta->meta_value;
+                    }
+                }
+                if ( '' === $caption && '' === $description && '' === $alt ) {
+                    continue;
+                }
+
+                $urls   = array_keys( $content_urls[ (int) $wp->post_id ] ?? array() );
+                $urls[] = (string) $wp->attachment_url;
+                $hashes = array_unique( array_map( 'sha1', $urls ) );
+                $copies = $wpdb->get_col( $wpdb->prepare( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- One-off lookup during import; placeholders built from the hash list.
+                    "SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = '_elementor_source_image_hash' AND meta_value IN (" . implode( ',', array_fill( 0, count( $hashes ), '%s' ) ) . ')',
+                    $hashes
+                ) );
+                foreach ( $copies as $copy_id ) {
+                    $copy = get_post( (int) $copy_id );
+                    if ( ! $copy || 'attachment' !== $copy->post_type ) {
+                        continue;
+                    }
+                    $fields = array();
+                    if ( '' !== $caption && '' === $copy->post_excerpt ) {
+                        $fields['post_excerpt'] = $caption;
+                    }
+                    if ( '' !== $description && '' === $copy->post_content ) {
+                        $fields['post_content'] = $description;
+                    }
+                    if ( $fields ) {
+                        $wpdb->update( $wpdb->posts, $fields, array( 'ID' => $copy->ID ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Keeps the attachment's dates and skips save hooks.
+                        clean_post_cache( $copy->ID );
+                    }
+                    if ( '' !== $alt && '' === (string) get_post_meta( $copy->ID, '_wp_attachment_image_alt', true ) ) {
+                        update_post_meta( $copy->ID, '_wp_attachment_image_alt', wp_slash( $alt ) );
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Date WordPress' default posts just before the oldest imported post.
      *
      * The default "Hello world!" post carries the site creation date, so it is
@@ -652,6 +802,131 @@ class Solace_Import_Elementor_Process extends XWP_Background_Process {
                 'post_date'     => get_date_from_gmt( $date ),
                 'post_date_gmt' => $date,
             ) );
+        }
+    }
+
+    /**
+     * Put the demo's slugs and dates back on the imported posts.
+     *
+     * Elementor's content importer creates every Elementor-built post from its title
+     * only, so posts that share a title swap slugs ("name" vs "name-2", depending on
+     * the import order; a post from the WXR file can lose its slug to one of them too),
+     * and each one gets the import time as its date. Solace Starter records post_name
+     * and the dates in the kit manifest; older kits only carry the post URL, which
+     * still gives the slug.
+     *
+     * A slug is only changed when it differs from the demo one by a "-N" suffix, and
+     * never when a post outside this import holds the demo slug.
+     *
+     * @param \ZipArchive $zip    Opened handle of the imported kit zip.
+     * @param array       $result Return value of Elementor's import_kit().
+     * @return void
+     */
+    private function restore_kit_post_names( $zip, $result ) {
+        global $wpdb;
+
+        if ( ! $zip instanceof \ZipArchive || ! is_array( $result ) ) {
+            return;
+        }
+
+        // New post ID => fields to restore.
+        $wanted = array();
+        foreach ( $this->wxr_post_names as $post_id => $post_name ) {
+            $wanted[ $post_id ] = array( 'post_name' => $post_name );
+        }
+
+        $manifest = json_decode( (string) $zip->getFromName( 'manifest.json' ), true );
+        if ( ! empty( $manifest['content'] ) && is_array( $manifest['content'] ) ) {
+            foreach ( $manifest['content'] as $post_type => $posts ) {
+                $map = isset( $result['content'][ $post_type ]['succeed'] ) ? $result['content'][ $post_type ]['succeed'] : array();
+                if ( ! is_array( $posts ) || ! is_array( $map ) ) {
+                    continue;
+                }
+                foreach ( $posts as $old_id => $settings ) {
+                    if ( empty( $map[ $old_id ] ) || ! is_numeric( $map[ $old_id ] ) || ! is_array( $settings ) ) {
+                        continue;
+                    }
+                    $fields = array();
+                    if ( ! empty( $settings['post_name'] ) ) {
+                        $fields['post_name'] = (string) $settings['post_name'];
+                    } elseif ( ! empty( $settings['url'] ) ) {
+                        $path = (string) wp_parse_url( $settings['url'], PHP_URL_PATH );
+                        $fields['post_name'] = sanitize_title( basename( untrailingslashit( $path ) ) );
+                    }
+                    foreach ( array( 'post_date', 'post_date_gmt' ) as $key ) {
+                        if ( ! empty( $settings[ $key ] ) && '0000-00-00 00:00:00' !== $settings[ $key ] ) {
+                            $fields[ $key ] = (string) $settings[ $key ];
+                        }
+                    }
+                    $wanted[ (int) $map[ $old_id ] ] = $fields;
+                }
+            }
+        }
+
+        $base = function ( $slug ) {
+            return preg_replace( '/-\d+$/', '', $slug );
+        };
+
+        // Slug changes worth making: same name apart from a "-N" suffix.
+        $renames = array();
+        foreach ( $wanted as $post_id => $fields ) {
+            $post = get_post( $post_id );
+            if ( ! $post || empty( $fields['post_name'] ) || $post->post_name === $fields['post_name'] ) {
+                continue;
+            }
+            $current = $post->post_name;
+            $target  = $fields['post_name'];
+            if ( $base( $current ) === $base( $target ) || $base( $current ) === $target || $current === $base( $target ) ) {
+                $renames[ $post_id ] = $target;
+            }
+        }
+
+        // Drop a rename while its slug would still be held by a post that keeps it,
+        // e.g. a page the site had before the import. Repeat until nothing changes.
+        do {
+            $dropped = false;
+            $claimed = array();
+            foreach ( $renames as $post_id => $target ) {
+                $post = get_post( $post_id );
+                $key  = $post->post_type . '|' . $post->post_parent . '|' . $target;
+                if ( isset( $claimed[ $key ] ) ) {
+                    unset( $renames[ $post_id ], $renames[ $claimed[ $key ] ] );
+                    $dropped = true;
+                    continue 2;
+                }
+                $claimed[ $key ] = $post_id;
+                $holders = $wpdb->get_col( $wpdb->prepare( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-off lookup during import.
+                    "SELECT ID FROM {$wpdb->posts} WHERE post_name = %s AND post_type = %s AND post_parent = %d AND ID <> %d AND post_status NOT IN ( 'trash', 'auto-draft', 'inherit' )",
+                    $target,
+                    $post->post_type,
+                    $post->post_parent,
+                    $post_id
+                ) );
+                foreach ( $holders as $holder ) {
+                    if ( ! isset( $renames[ (int) $holder ] ) ) {
+                        unset( $renames[ $post_id ] );
+                        $dropped = true;
+                        continue 3;
+                    }
+                }
+            }
+        } while ( $dropped );
+
+        foreach ( $wanted as $post_id => $fields ) {
+            $data = array();
+            if ( isset( $renames[ $post_id ] ) ) {
+                $data['post_name'] = $renames[ $post_id ];
+            }
+            if ( ! empty( $fields['post_date'] ) && ! empty( $fields['post_date_gmt'] ) ) {
+                $data['post_date']     = $fields['post_date'];
+                $data['post_date_gmt'] = $fields['post_date_gmt'];
+            }
+            if ( $data ) {
+                // Direct update: wp_update_post() would run the new slugs through
+                // wp_unique_post_slug() while the swapped posts still hold them.
+                $wpdb->update( $wpdb->posts, $data, array( 'ID' => $post_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- See above.
+                clean_post_cache( $post_id );
+            }
         }
     }
 
@@ -921,6 +1196,10 @@ class Solace_Import_Elementor_Process extends XWP_Background_Process {
         update_post_meta($post_id, $imported_demo_name, true);
 
         update_post_meta($post_id, 'solace_import_posts', true);
+
+        if ( ! empty( $post['post_name'] ) && ! in_array( $post['post_type'], array( 'attachment', 'nav_menu_item' ), true ) ) {
+            $this->wxr_post_names[ (int) $post_id ] = $post['post_name'];
+        }
 
         if ($post['post_type'] === 'product') {
             update_post_meta($post_id, 'solace_import_products', true);
@@ -1334,32 +1613,11 @@ class Solace_Extra_Import {
             wp_die();
         }
 
-        // Fix products sale shortcode.
+        // Fix products sale shortcode: [products on_sale] reads the cached on-sale ID list, so drop the cache
+        // (the product lookup table, onsale included, is rebuilt after the kit import). Never re-save products
+        // here: the old +1/-1 re-save left every sale product's regular price 1 lower than the demo's.
         if ( class_exists( 'WooCommerce' ) ) {
-            global $wpdb;
-
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- We need this to get all the terms and taxonomy. Traditional WP_Query would have been expensive here.        
-            $post_ids = $wpdb->get_col("SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key='solace_import_posts'");
-
-            // looping products
-            foreach ( $post_ids as $id ) {
-                $product = wc_get_product( $id );
-                if ( $product && !is_wp_error( $product ) ) {
-
-                    $sale_price = $product->get_sale_price();
-
-                    if ( $sale_price ) {
-                        $new_regular_price = $product->get_regular_price();
-                        $product->set_regular_price( $new_regular_price + 1 );
-
-                        $product->save();
-
-                        $product->set_regular_price( $new_regular_price - 1 );
-
-                        $product->save();
-                    }
-                }
-            }
+            delete_transient( 'wc_products_onsale' );
         }
 
         // Ensure the 'plugin.php' file is loaded to use WordPress plugin functions.

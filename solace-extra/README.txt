@@ -3,8 +3,8 @@ Contributors: solacewp
 Donate link: https://solacewp.com/
 Tags: solace, import, template, kit
 Requires at least: 6.2
-Tested up to: 7.1
-Stable tag: 1.8.0
+Tested up to: 7.1.5
+Stable tag: 1.8.1
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
@@ -68,6 +68,15 @@ https://www.google.com/recaptcha/api.js
 
 
 == Changelog ==
+
+= 1.8.1 - 11 December 2026 =
+
+* fix: Starter Templates: images already imported by the Elementor kit are reused instead of downloaded again
+* fix: Starter Templates: imported images keep the demo's caption, description and alt text
+* fix: Starter Templates: imported posts keep the demo's slugs and dates
+* fix: Starter Templates: the untouched "Hello world!" post is moved to the trash on a fresh site
+* fix: Starter Templates: sale products keep the demo's regular price, and the on-sale products list is refreshed after import
+* tweak: Starter Templates: the Image License note explains how to contact us about using the demo images
 
 = 1.8.0 - 29 October 2026 =
 
